@@ -706,6 +706,7 @@ static void sse_sender_task(void *arg)
 {
     char cur_gesture[32] = "";
     char event_buf[128];
+    int64_t last_send_time = esp_timer_get_time();
 
     while (true) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -715,23 +716,49 @@ static void sse_sender_task(void *arg)
         gesture_task_get_result(name, sizeof(name), &score);
 
         bool changed = (strcmp(name, cur_gesture) != 0);
-        if (changed) {
-            memcpy(cur_gesture, name, sizeof(cur_gesture));
-            cur_gesture[sizeof(cur_gesture) - 1] = '\0';
+        int64_t now = esp_timer_get_time();
+        bool send_ping = (!changed && (now - last_send_time > 2000000)); // Heartbeat every 2 seconds
+
+        if (!changed && !send_ping) {
+            continue;
         }
 
         if (xSemaphoreTake(s_sse_mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
             continue;
         }
 
-        if (!changed) {
+        // Check if there are any active clients connected
+        bool has_clients = false;
+        for (int i = 0; i < SSE_MAX_CLIENTS; i++) {
+            if (s_sse_clients[i].req) {
+                has_clients = true;
+                break;
+            }
+        }
+
+        if (!has_clients) {
+            if (changed) {
+                memcpy(cur_gesture, name, sizeof(cur_gesture));
+                cur_gesture[sizeof(cur_gesture) - 1] = '\0';
+            }
             xSemaphoreGive(s_sse_mutex);
             continue;
         }
 
-        int len = snprintf(event_buf, sizeof(event_buf),
+        int len = 0;
+        if (changed) {
+            memcpy(cur_gesture, name, sizeof(cur_gesture));
+            cur_gesture[sizeof(cur_gesture) - 1] = '\0';
+            len = snprintf(event_buf, sizeof(event_buf),
                            "data:{\"gesture\":\"%s\",\"score\":%.4f}\n\n",
                            name, score);
+            last_send_time = now;
+        } else if (send_ping) {
+            // EventSource comment lines starting with ':' are ignored by browsers,
+            // but keep the connection alive and detect disconnections.
+            len = snprintf(event_buf, sizeof(event_buf), ": ping\n\n");
+            last_send_time = now;
+        }
 
         for (int i = 0; i < SSE_MAX_CLIENTS; i++) {
             if (!s_sse_clients[i].req) {
@@ -921,7 +948,8 @@ static esp_err_t status_handler(httpd_req_t *req)
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-    httpd_resp_set_hdr(req, "Connection", "close"); // Free socket immediately
+    // Removed Connection: close to support HTTP keep-alive, letting the browser
+    // reuse the TCP connection for status polling rather than opening a new one every second.
     return httpd_resp_send(req, json_response, HTTPD_RESP_USE_STRLEN);
 }
 
